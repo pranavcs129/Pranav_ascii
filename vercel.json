@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    {
+      "source": "/",
+      "destination": "/pranav_ascii_final_realfinal.html"
+    }
+  ]
+}
