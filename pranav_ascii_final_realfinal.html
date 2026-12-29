@@ -229,7 +229,7 @@
         function Z_gridInit() { const W = innerWidth, Hh = innerHeight; Z_FS = Math.max((W < 768 || Hh < 500) ? 5.2 : 4.8, Math.sqrt(W * Hh / (.6 * 34000))); Z_GC = Math.floor(W / (Z_FS * .6)); Z_GR = Math.floor(Hh / Z_FS); Z_AC.width = Z_GC; Z_AC.height = Z_GR; Z_PRE.style.fontSize = Z_FS + 'px'; Z_PRE.style.left = ((W - Z_GC * .6 * Z_FS) / 2) + 'px' }
         function Z_asciiFrame() {
             if (Z_PAUSE) return; const n = performance.now(); if (n - Z_lastA < 50) return; Z_lastA = n; Z_CELLS = [];
-            Z_ax2.clearRect(0, 0, Z_GC, Z_GR); Z_ax2.imageSmoothingEnabled = true; Z_ax2.imageSmoothingQuality = 'high'; Z_ax2.drawImage(r.domElement, 0, 0, Z_GC, Z_GR);
+            Z_ax2.clearRect(0, 0, Z_GC, Z_GR); Z_ax2.imageSmoothingEnabled = true; Z_ax2.imageSmoothingQuality = 'low'; Z_ax2.drawImage(r.domElement, 0, 0, Z_GC, Z_GR);
             const d = Z_ax2.getImageData(0, 0, Z_GC, Z_GR).data;
             const needDom = Z_PRE.style.visibility !== 'hidden' && Z_PRE.style.display !== 'none';
             let out = '', last = '';
@@ -642,9 +642,9 @@
   const bucketY    = Array.from({ length: BUCKETS }, () => new Float32Array(N));
   const bucketCnt  = new Int32Array(BUCKETS);
 
-  // Pre-rendered glyph atlas (eliminates 13,000+ per-frame fillText calls & slow blur filter)
-  const WP_TILE = 28;
-  const WP_BASE_FS = 20;
+  // Pre-rendered crisp 12x12 glyph atlas (fast 1:1 blit, zero downscale flicker)
+  const WP_TILE = 12;
+  const WP_BASE_FS = 9;
   const wpAtlas = document.createElement('canvas');
   wpAtlas.width = RAMP_LEN * WP_TILE;
   wpAtlas.height = (BUCKETS + 1) * WP_TILE;
@@ -682,7 +682,7 @@
   // =========================================================================
   let vw = window.innerWidth;
   let vh = window.innerHeight;
-  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+  let dpr = Math.min(window.devicePixelRatio || 1, 1.5);
 
   const camera = {
     scale: 1,
@@ -696,7 +696,7 @@
     resize() {
       vw = window.innerWidth;
       vh = window.innerHeight;
-      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      dpr = Math.min(window.devicePixelRatio || 1, 1.5);
 
       canvas.width = Math.round(vw * dpr);
       canvas.height = Math.round(vh * dpr);
@@ -1154,18 +1154,48 @@
     const curRadius = 96;
     const curRadiusSq = curRadius * curRadius;
 
-    // Spring constants for smooth character scatter & return
+  // Cached static base bitmap (body/face/hand/bindi) for settled portrait frames
+  let staticPortraitCanvas = null;
+  function getStaticPortraitCanvas() {
+    if (staticPortraitCanvas) return staticPortraitCanvas;
+    const sc = 2;
+    const cw = Math.round(SRC_W * sc), ch = Math.round(SRC_H * sc);
+    const cv = document.createElement('canvas');
+    cv.width = cw; cv.height = ch;
+    const sctx = cv.getContext('2d');
+    const fs0 = CELL_H * sc * 1.13;
+    sctx.font = `500 ${fs0.toFixed(2)}px "SF Mono", "Menlo", "Consolas", "Liberation Mono", "Courier New", monospace`;
+    sctx.textAlign = 'center'; sctx.textBaseline = 'middle';
+    for (let b = 0; b < BUCKETS; b++) {
+      sctx.fillStyle = PALETTE[b];
+      for (let i = 0; i < N; i++) {
+        const reg = regionArr[i];
+        if (reg === R_HAIR || reg === R_EYE_L || reg === R_EYE_R) continue;
+        const charIdx = baseIdx[i], lum = baseLum[i];
+        if (charIdx <= 0 || lum < 16) continue;
+        const bIdx = clamp(Math.floor(((lum - 16) / 239) * (BUCKETS - 1)), 0, BUCKETS - 1);
+        if (bIdx !== b) continue;
+        sctx.fillText(RAMP[charIdx], baseX[i] * sc, baseY[i] * sc);
+      }
+    }
+    staticPortraitCanvas = cv;
+    return cv;
+  }
+
+  // Spring constants for smooth character scatter & return
     const springK = 28.0;
     const damping = Math.exp(-dt * 7.8);
+    const useStatic = elapsed >= PHASE1_END && !cursor.active && ripples.length === 0;
 
     // -----------------------------------------------------------------------
     // PER-CELL INDEPENDENT LAYER EVALUATION
     // -----------------------------------------------------------------------
     for (let i = 0; i < N; i++) {
+      const reg = regionArr[i];
+      if (useStatic && reg !== R_HAIR && reg !== R_EYE_L && reg !== R_EYE_R) continue;
       const tSpawn = spawnTime[i];
       if (elapsed < tSpawn) continue;
 
-      const reg = regionArr[i];
       const bx = baseX[i];
       const by = baseY[i];
       const tLock = lockTime[i];
@@ -1301,12 +1331,8 @@
         py += bodyBreathY;
       }
 
-      // ---- INDEPENDENT LAYER 4: SUBTLE CALM HIGHLIGHT BREATH (minimal flicker) ----
-      if (elapsed >= tLock && charIdx > 0 && reg !== R_BINDI && reg !== R_EYE_L && reg !== R_EYE_R) {
-        const flicker = Math.sin(elapsed * (0.55 + seedA[i] * 0.70) + seedB[i] * 62.8);
-        const hiWeight = lum > 175 ? 0.65 : 0.18;
-        lum = clamp(lum + flicker * 3.0 * hiWeight, 22, 255);
-      }
+      // ---- INDEPENDENT LAYER 4: CALM STEADY HIGHLIGHTS (zero flicker) ----
+      // Kept steady so glyphs never cross luminance bucket boundaries on idle frames
 
       // ---- INDEPENDENT LAYER 5: INTERACTIVE CURSOR DISPLACEMENT & RIPPLES ----
       let forceX = 0;
@@ -1498,6 +1524,9 @@
     ctx.fillRect(0, 0, vw, vh);
 
     // Font size scales dynamically with camera zoom so characters stay razor-sharp during zoom
+    if (useStatic) {
+      ctx.drawImage(getStaticPortraitCanvas(), offX + faceBreathX * 0.5 * scale, offY + bodyBreathY * scale, SRC_W * scale, SRC_H * scale);
+    }
     const fontSize = Math.max(4.4, CELL_H * scale * 1.13);
     const drawSz = (fontSize / WP_BASE_FS) * WP_TILE;
     const halfDraw = drawSz * 0.5;
@@ -1510,7 +1539,7 @@
       const xs = bucketX[b];
       const ys = bucketY[b];
       for (let j = 0; j < cnt; j++) {
-        ctx.drawImage(wpAtlas, chars[j] * WP_TILE, sy, WP_TILE, WP_TILE, xs[j] - halfDraw, ys[j] - halfDraw, drawSz, drawSz);
+        ctx.drawImage(wpAtlas, chars[j] * WP_TILE, sy, WP_TILE, WP_TILE, (xs[j] - halfDraw) | 0, (ys[j] - halfDraw) | 0, drawSz, drawSz);
       }
     }
 
@@ -2030,8 +2059,8 @@ const AudioDir = {
         ASH_PAL[i] = `rgb(${ar},${ag},${ab})`;
     }
 
-    /* Pre-baked Glyph Atlases (Canvas2D spritesheets replacing thousands of fillText calls/frame) */
-    const S7_TILE = 28, S7_BASE_FS = 20;
+    /* Pre-baked Glyph Atlases (12x12 spritesheets for fast blitting without downscale flicker) */
+    const S7_TILE = 12, S7_BASE_FS = 9;
     const palAtlas = document.createElement("canvas");
     palAtlas.width = PAL.length * S7_TILE;
     palAtlas.height = (BUCKETS + 2) * S7_TILE;
@@ -2117,7 +2146,7 @@ const AudioDir = {
     const ashCnt = new Int32Array(BUCKETS);
 
     function size() {
-        dpr = Math.min(devicePixelRatio || 1, 2);
+        dpr = Math.min(devicePixelRatio || 1, 1.5);
         W = innerWidth; H = innerHeight;
         fx.width = Math.round(W * dpr); fx.height = Math.round(H * dpr);
         g.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -2460,19 +2489,19 @@ const AudioDir = {
         const drawSz = (fontSize / S7_BASE_FS) * S7_TILE, halfD = drawSz * 0.5;
         if (opts.extrude && sh2Cnt > 0) {
             const sy = (BUCKETS + 1) * S7_TILE;
-            for (let j = 0; j < sh2Cnt; j++) g.drawImage(palAtlas, (ashChar[0][j] || 1) * S7_TILE, sy, S7_TILE, S7_TILE, ashX[0][j] - halfD, ashY[0][j] - halfD, drawSz, drawSz);
+            for (let j = 0; j < sh2Cnt; j++) g.drawImage(palAtlas, (ashChar[0][j] || 1) * S7_TILE, sy, S7_TILE, S7_TILE, (ashX[0][j] - halfD) | 0, (ashY[0][j] - halfD) | 0, drawSz, drawSz);
         }
         if (opts.extrude && shCnt > 0) {
             const sy = BUCKETS * S7_TILE;
-            for (let j = 0; j < shCnt; j++) g.drawImage(palAtlas, (bChar[0][j] || 1) * S7_TILE, sy, S7_TILE, S7_TILE, bX[0][j] - halfD, bY[0][j] - halfD, drawSz, drawSz);
+            for (let j = 0; j < shCnt; j++) g.drawImage(palAtlas, (bChar[0][j] || 1) * S7_TILE, sy, S7_TILE, S7_TILE, (bX[0][j] - halfD) | 0, (bY[0][j] - halfD) | 0, drawSz, drawSz);
         }
         for (let b = 1; b < BUCKETS; b++) {
             const cnt = bCnt[b]; if (!cnt) continue;
             const sy = b * S7_TILE;
-            for (let j = 0; j < cnt; j++) g.drawImage(palAtlas, (bChar[b][j] || 1) * S7_TILE, sy, S7_TILE, S7_TILE, bX[b][j] - halfD, bY[b][j] - halfD, drawSz, drawSz);
+            for (let j = 0; j < cnt; j++) g.drawImage(palAtlas, (bChar[b][j] || 1) * S7_TILE, sy, S7_TILE, S7_TILE, (bX[b][j] - halfD) | 0, (bY[b][j] - halfD) | 0, drawSz, drawSz);
         }
         if (!opts.extrude && bCnt[0] > 0) {
-            for (let j = 0; j < bCnt[0]; j++) g.drawImage(palAtlas, (bChar[0][j] || 1) * S7_TILE, 0, S7_TILE, S7_TILE, bX[0][j] - halfD, bY[0][j] - halfD, drawSz, drawSz);
+            for (let j = 0; j < bCnt[0]; j++) g.drawImage(palAtlas, (bChar[0][j] || 1) * S7_TILE, 0, S7_TILE, S7_TILE, (bX[0][j] - halfD) | 0, (bY[0][j] - halfD) | 0, drawSz, drawSz);
         }
     }
 
@@ -2590,7 +2619,7 @@ const AudioDir = {
             });
         }
         // Dense volumetric mid-flight ASCII particle ribbons between I AM and PCS
-        const SWIRL_EXTRA = 1600;
+        const SWIRL_EXTRA = 650;
         for (let k = 0; k < SWIRL_EXTRA; k++) {
             const si = Math.floor(hash01(k * 9.3 + 1.1) * src.length) % Math.max(1, src.length);
             const di = Math.floor(hash01(k * 4.7 + 2.9) * dst.length) % Math.max(1, dst.length);
@@ -3085,18 +3114,18 @@ const AudioDir = {
             const c = Z_CELLS[i], idx = liveRmpIdx[c[2]];
             if (!idx) continue;
             if (c[3] !== last) { last = c[3]; row = getLiveRow(last); }
-            g.drawImage(row, idx * S7_TILE, 0, S7_TILE, S7_TILE, L + c[0] * 0.6 * curFs, c[1] * curFs, drawSz, drawSz);
+            g.drawImage(row, idx * S7_TILE, 0, S7_TILE, S7_TILE, (L + c[0] * 0.6 * curFs) | 0, (c[1] * curFs) | 0, drawSz, drawSz);
         }
     }
 
     /* ===== Master State Machine ===== */
-    let phase = "wait", pt = 0, last = 0, done = false, stTime = 0, manualSongT = null, manualSec2 = null, fxCleared = false;
+    let phase = "wait", pt = 0, last = 0, done = false, stTime = 0, manualSongT = null, manualSec2 = null, fxCleared = false, lastLiveTick = -1;
     Z_PRE.style.visibility = "hidden";
     function enter(p) { phase = p; pt = 0; }
 
     function startIntro() {
         // Note: do NOT call stopAll() here if initial tap just triggered prime() milliseconds earlier!
-        done = false; portraitOn = false; disBuilt = false; fxCleared = false; stTime = 0; s2Sec = 0; manualSec2 = null; hitT = -1; fx.style.transform = "";
+        done = false; portraitOn = false; disBuilt = false; fxCleared = false; lastLiveTick = -1; stTime = 0; s2Sec = 0; manualSec2 = null; hitT = -1; fx.style.transform = "";
         Z_CELLS.length = 0; Z_lastA = 0;
         window.__STOP3D = false; Z_PAUSE = false; Z_PRE.style.display = ""; Z_PRE.style.visibility = "hidden";
         reset(); landed = false; laughed = false;
@@ -3173,15 +3202,19 @@ const AudioDir = {
             return;
         }
         if (phase === "intro") {
-            g.fillStyle = "#000000"; g.fillRect(0, 0, W, H);
             if (IN.ph === 5 && !laughed) { laughed = true; laugh(); }
             if (IN.ph === 0) landed = false; else if (!landed) { landed = true; impact(); }
-            drawLive(); drawImpact(dtMs);
-            if (IN.ph === 1 && IN.t > 0.06) floatText(["z", "Z", "Z"], IN.t * 1000, W * 0.5 + H * 0.12, H * 0.40, Math.max(14, H * 0.035));
-            if (IN.ph === 2 && IN.t < 0.7) {
-                const k = smt(0, 0.15, IN.t);
-                g.font = `bold ${H * 0.09 * (0.6 + 0.4 * k)}px "Courier New", monospace`; g.fillStyle = "#eee"; g.textAlign = "center"; g.textBaseline = "middle";
-                g.globalAlpha = k * (1 - smt(0.5, 0.7, IN.t)); g.fillText("!", W * 0.5 + H * 0.12, H * 0.38); g.globalAlpha = 1; g.textAlign = "left";
+            const needLive = Z_lastA !== lastLiveTick || hitT >= 0 || IN.ph === 1 || IN.ph === 2;
+            if (needLive) {
+                lastLiveTick = Z_lastA;
+                g.fillStyle = "#000000"; g.fillRect(0, 0, W, H);
+                drawLive(); drawImpact(dtMs);
+                if (IN.ph === 1 && IN.t > 0.06) floatText(["z", "Z", "Z"], IN.t * 1000, W * 0.5 + H * 0.12, H * 0.40, Math.max(14, H * 0.035));
+                if (IN.ph === 2 && IN.t < 0.7) {
+                    const k = smt(0, 0.15, IN.t);
+                    g.font = `bold ${H * 0.09 * (0.6 + 0.4 * k)}px "Courier New", monospace`; g.fillStyle = "#eee"; g.textAlign = "center"; g.textBaseline = "middle";
+                    g.globalAlpha = k * (1 - smt(0.5, 0.7, IN.t)); g.fillText("!", W * 0.5 + H * 0.12, H * 0.38); g.globalAlpha = 1; g.textAlign = "left";
+                }
             }
             if (IN.ph === 5 && IN.t > 2.25) enterScene2();
             return;
