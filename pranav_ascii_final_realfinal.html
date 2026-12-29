@@ -1385,8 +1385,8 @@
       bucketY[bIdx][pos] = sy;
 
       // Subtle glow contribution for brightest highlights & shimmering eyes
-      if (lum > 186 || extraGlow > 0.14) {
-        const gStrength = clamp(((lum - 180) / 75) * 0.55 + extraGlow, 0.1, 1.0);
+      if (lum > 165 || extraGlow > 0.12) {
+        const gStrength = clamp(((lum - 160) / 95) * 0.72 + extraGlow, 0.14, 1.0);
         glowChar[glowCnt] = charIdx;
         glowX[glowCnt] = sx;
         glowY[glowCnt] = sy;
@@ -1501,19 +1501,19 @@
       glowCtx.font = `600 ${gFontSize.toFixed(2)}px "SF Mono", "Menlo", "Consolas", monospace`;
       glowCtx.textAlign = 'center';
       glowCtx.textBaseline = 'middle';
-      glowCtx.fillStyle = 'rgba(236, 244, 255, 0.85)';
+      glowCtx.fillStyle = 'rgba(240, 246, 255, 0.92)';
 
       for (let j = 0; j < glowCnt; j++) {
-        if (glowAlpha[j] > 0.22) {
+        if (glowAlpha[j] > 0.18) {
           glowCtx.fillText(RAMP[glowChar[j]], glowX[j] * gsx, glowY[j] * gsy);
         }
       }
 
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
-      ctx.globalAlpha = 0.28;
+      ctx.globalAlpha = 0.42;
       if ('filter' in ctx) {
-        ctx.filter = 'blur(3.5px)';
+        ctx.filter = 'blur(4.5px)';
       }
       ctx.drawImage(glowCanvas, 0, 0, vw, vh);
       ctx.restore();
