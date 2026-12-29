@@ -537,9 +537,10 @@
   const REVEAL_END = 6.60;     // 4.6–6.6s: 2-second full portrait reveal hold
   const ZOOM_END   = 10.20;    // 6.6–10.2s: slow smooth cinematic zoom toward face
 
-  // Canvas setup
+  // Canvas setup (avoid desynchronized:true which causes flickering/stalls in Instagram/iOS WebView)
   const canvas = document.getElementById('wallpaper');
-  const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const isMob = /Mobi|Android|iPhone|iPad|iPod|Instagram/i.test(navigator.userAgent) || Math.min(window.innerWidth, window.innerHeight) < 768;
 
   // Offscreen lightweight bloom canvas (1/4 resolution) for subtle silver-white highlight glow
   const glowCanvas = document.createElement('canvas');
@@ -682,7 +683,7 @@
   // =========================================================================
   let vw = window.innerWidth;
   let vh = window.innerHeight;
-  let dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  let dpr = isMob ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
 
   const camera = {
     scale: 1,
@@ -696,7 +697,7 @@
     resize() {
       vw = window.innerWidth;
       vh = window.innerHeight;
-      dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      dpr = (isMob || Math.min(vw, vh) < 768) ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
 
       canvas.width = Math.round(vw * dpr);
       canvas.height = Math.round(vh * dpr);
@@ -1117,10 +1118,40 @@
   let lastTime = startTime;
   let manualElapsed = null;
   let stopped = false;
+  // Cached static base bitmap (body/face/hand/bindi) for settled portrait frames - declared ONCE outside renderFrame!
+  let staticPortraitCanvas = null;
+  function getStaticPortraitCanvas() {
+    if (staticPortraitCanvas) return staticPortraitCanvas;
+    const sc = isMob ? 1 : 1.5;
+    const cw = Math.round(SRC_W * sc), ch = Math.round(SRC_H * sc);
+    const cv = document.createElement('canvas');
+    cv.width = cw; cv.height = ch;
+    const sctx = cv.getContext('2d');
+    const fs0 = CELL_H * sc * 1.13;
+    sctx.font = `500 ${fs0.toFixed(2)}px "SF Mono", "Menlo", "Consolas", "Liberation Mono", "Courier New", monospace`;
+    sctx.textAlign = 'center'; sctx.textBaseline = 'middle';
+    const step = isMob ? 2 : 1;
+    for (let b = 0; b < BUCKETS; b++) {
+      sctx.fillStyle = PALETTE[b];
+      for (let i = 0; i < N; i += step) {
+        const reg = regionArr[i];
+        if (reg === R_HAIR || reg === R_EYE_L || reg === R_EYE_R) continue;
+        const charIdx = baseIdx[i], lum = baseLum[i];
+        if (charIdx <= 0 || lum < 16) continue;
+        const bIdx = clamp(Math.floor(((lum - 16) / 239) * (BUCKETS - 1)), 0, BUCKETS - 1);
+        if (bIdx !== b) continue;
+        sctx.fillText(RAMP[charIdx], baseX[i] * sc, baseY[i] * sc);
+      }
+    }
+    staticPortraitCanvas = cv;
+    return cv;
+  }
+
   let rafId = 0;
 
   function renderFrame(now) {
     if (stopped) return;
+    if (document.hidden) { lastTime = now; rafId = requestAnimationFrame(renderFrame); return; }
     const rawDt = (now - lastTime) * 0.001;
     const dt = clamp(rawDt, 0.001, 0.05);
     lastTime = now;
@@ -1154,43 +1185,16 @@
     const curRadius = 96;
     const curRadiusSq = curRadius * curRadius;
 
-  // Cached static base bitmap (body/face/hand/bindi) for settled portrait frames
-  let staticPortraitCanvas = null;
-  function getStaticPortraitCanvas() {
-    if (staticPortraitCanvas) return staticPortraitCanvas;
-    const sc = 2;
-    const cw = Math.round(SRC_W * sc), ch = Math.round(SRC_H * sc);
-    const cv = document.createElement('canvas');
-    cv.width = cw; cv.height = ch;
-    const sctx = cv.getContext('2d');
-    const fs0 = CELL_H * sc * 1.13;
-    sctx.font = `500 ${fs0.toFixed(2)}px "SF Mono", "Menlo", "Consolas", "Liberation Mono", "Courier New", monospace`;
-    sctx.textAlign = 'center'; sctx.textBaseline = 'middle';
-    for (let b = 0; b < BUCKETS; b++) {
-      sctx.fillStyle = PALETTE[b];
-      for (let i = 0; i < N; i++) {
-        const reg = regionArr[i];
-        if (reg === R_HAIR || reg === R_EYE_L || reg === R_EYE_R) continue;
-        const charIdx = baseIdx[i], lum = baseLum[i];
-        if (charIdx <= 0 || lum < 16) continue;
-        const bIdx = clamp(Math.floor(((lum - 16) / 239) * (BUCKETS - 1)), 0, BUCKETS - 1);
-        if (bIdx !== b) continue;
-        sctx.fillText(RAMP[charIdx], baseX[i] * sc, baseY[i] * sc);
-      }
-    }
-    staticPortraitCanvas = cv;
-    return cv;
-  }
-
-  // Spring constants for smooth character scatter & return
+    // Spring constants for smooth character scatter & return
     const springK = 28.0;
     const damping = Math.exp(-dt * 7.8);
     const useStatic = elapsed >= PHASE1_END && !cursor.active && ripples.length === 0;
+    const cellStep = isMob ? 2 : 1;
 
     // -----------------------------------------------------------------------
     // PER-CELL INDEPENDENT LAYER EVALUATION
     // -----------------------------------------------------------------------
-    for (let i = 0; i < N; i++) {
+    for (let i = 0; i < N; i += cellStep) {
       const reg = regionArr[i];
       if (useStatic && reg !== R_HAIR && reg !== R_EYE_L && reg !== R_EYE_R) continue;
       const tSpawn = spawnTime[i];
@@ -1546,7 +1550,7 @@
     // =======================================================================
     // RENDER PASS 2: SUBTLE SILVER-WHITE BLOOM (downsampled mip, zero ctx.filter)
     // =======================================================================
-    if (glowCnt > 0) {
+    if (glowCnt > 0 && !isMob) {
       const gw = glowCanvas.width;
       const gh = glowCanvas.height;
       const gsx = gw / vw;
@@ -1742,28 +1746,28 @@ const AudioDir = {
         this.decoding = true;
         this.preloadRaw();
         this.songRaw.then(b => {
-            if (b) return a.decodeAudioData(b.slice(0)).then(buf => ({ buf, off: SONG_START_OFFSET })).catch(() => {
+            if (b && a.state !== "closed") return a.decodeAudioData(b.slice(0)).then(buf => ({ buf, off: SONG_START_OFFSET })).catch(() => {
                 if (this.isHttp) this.attachElFromBytes("song", b);
                 return null;
             });
             return null;
         }).then(r => {
             if (r && r.buf) return r;
-            if (this.songEl) return null;
+            if (this.songEl || a.state === "closed") return null;
             return a.decodeAudioData(b64ToBuf(SONG_CLIP_B64)).then(buf => ({ buf, off: 0 }));
         }).then(r => {
             if (r && r.buf) { this.songBuf = r.buf; this.songOffset = r.off; }
         }).catch(() => {});
 
         this.ironRaw.then(b => {
-            if (b) return a.decodeAudioData(b.slice(0)).then(buf => ({ buf, off: IRON_OFFSET })).catch(() => {
+            if (b && a.state !== "closed") return a.decodeAudioData(b.slice(0)).then(buf => ({ buf, off: IRON_OFFSET })).catch(() => {
                 if (this.isHttp) this.attachElFromBytes("iron", b);
                 return null;
             });
             return null;
         }).then(r => {
             if (r && r.buf) return r;
-            if (this.ironEl) return null;
+            if (this.ironEl || a.state === "closed") return null;
             return a.decodeAudioData(b64ToBuf(IRON_CLIP_B64)).then(buf => ({ buf, off: 0 }));
         }).then(r => {
             if (r && r.buf) { this.ironBuf = r.buf; this.ironOffset = r.off; }
@@ -2146,7 +2150,8 @@ const AudioDir = {
     const ashCnt = new Int32Array(BUCKETS);
 
     function size() {
-        dpr = Math.min(devicePixelRatio || 1, 1.5);
+        const isMobile = /Mobi|Android|iPhone|iPad|iPod|Instagram/i.test(navigator.userAgent) || Math.min(innerWidth, innerHeight) < 768;
+        dpr = isMobile ? 1 : Math.min(devicePixelRatio || 1, 1.5);
         W = innerWidth; H = innerHeight;
         fx.width = Math.round(W * dpr); fx.height = Math.round(H * dpr);
         g.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -2946,7 +2951,9 @@ const AudioDir = {
         const faceBreathY = Math.sin(breathPhase - 0.55) * 0.28 * liveRamp;
         const faceBreathX = Math.sin(el * 0.42) * 0.16 * liveRamp;
 
+        const disStep = W < 768 ? 2 : 1;
         for (let i = 0; i < PN; i++) {
+            if (disStep === 2 && (i & 1) && i !== lingerPortraitIdx) continue;
             const reg = pReg[i], by = pBaseY[i];
             let px = pBaseX[i], py = by, lum = pBaseLum[i], chIdx = pBaseIdx[i];
             if (reg === R_HAIR) {
@@ -3006,7 +3013,9 @@ const AudioDir = {
         for (let b = 0; b < BUCKETS; b++) { bCnt[b] = 0; ashCnt[b] = 0; }
         const baseFontSize = Math.max(5.5, P_CH * snapScale * 1.13);
 
+        const disStep = W < 768 ? 2 : 1;
         for (let i = 0; i < PN; i++) {
+            if (disStep === 2 && (i & 1) && i !== lingerPortraitIdx) continue;
             const baseLum = pDisFrozenLum[i], baseCh = pDisFrozenChar[i];
             if (!baseLum || !baseCh) continue;
             const dT = pDisDetachT[i];
