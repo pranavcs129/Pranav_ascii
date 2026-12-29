@@ -642,6 +642,34 @@
   const bucketY    = Array.from({ length: BUCKETS }, () => new Float32Array(N));
   const bucketCnt  = new Int32Array(BUCKETS);
 
+  // Pre-rendered glyph atlas (eliminates 13,000+ per-frame fillText calls & slow blur filter)
+  const WP_TILE = 28;
+  const WP_BASE_FS = 20;
+  const wpAtlas = document.createElement('canvas');
+  wpAtlas.width = RAMP_LEN * WP_TILE;
+  wpAtlas.height = (BUCKETS + 1) * WP_TILE;
+  {
+    const actx = wpAtlas.getContext('2d');
+    actx.font = `500 ${WP_BASE_FS}px "SF Mono", "Menlo", "Consolas", "Liberation Mono", "Courier New", monospace`;
+    actx.textAlign = 'center';
+    actx.textBaseline = 'middle';
+    const half = WP_TILE * 0.5;
+    for (let b = 0; b < BUCKETS; b++) {
+      actx.fillStyle = PALETTE[b];
+      const cy = b * WP_TILE + half;
+      for (let c = 1; c < RAMP_LEN; c++) {
+        actx.fillText(RAMP[c], c * WP_TILE + half, cy);
+      }
+    }
+    actx.font = `600 ${WP_BASE_FS}px "SF Mono", "Menlo", "Consolas", monospace`;
+    actx.fillStyle = 'rgba(236, 244, 255, 0.85)';
+    const gcy = BUCKETS * WP_TILE + half;
+    for (let c = 1; c < RAMP_LEN; c++) {
+      actx.fillText(RAMP[c], c * WP_TILE + half, gcy);
+    }
+  }
+
+  // Font size scales dynamically with camera zoom so characters stay razor-sharp during zoom
   // Pre-allocated glow pass buffer (only brightest highlights + eye shimmer)
   const glowChar = new Uint8Array(N);
   const glowX    = new Float32Array(N);
@@ -675,8 +703,8 @@
       canvas.style.width = vw + 'px';
       canvas.style.height = vh + 'px';
 
-      glowCanvas.width = Math.max(1, Math.round(vw * 0.28));
-      glowCanvas.height = Math.max(1, Math.round(vh * 0.28));
+      glowCanvas.width = Math.max(1, Math.round(vw * 0.14));
+      glowCanvas.height = Math.max(1, Math.round(vh * 0.14));
 
       // Portrait-photo framing: fit the whole image to the viewport height,
       // centred horizontally (works for tall portrait sources and wide screens).
@@ -1471,24 +1499,23 @@
 
     // Font size scales dynamically with camera zoom so characters stay razor-sharp during zoom
     const fontSize = Math.max(4.4, CELL_H * scale * 1.13);
-    ctx.font = `500 ${fontSize.toFixed(2)}px "SF Mono", "Menlo", "Consolas", "Liberation Mono", "Courier New", monospace`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
+    const drawSz = (fontSize / WP_BASE_FS) * WP_TILE;
+    const halfDraw = drawSz * 0.5;
 
     for (let b = 0; b < BUCKETS; b++) {
       const cnt = bucketCnt[b];
       if (cnt === 0) continue;
-      ctx.fillStyle = PALETTE[b];
+      const sy = b * WP_TILE;
       const chars = bucketChar[b];
       const xs = bucketX[b];
       const ys = bucketY[b];
       for (let j = 0; j < cnt; j++) {
-        ctx.fillText(RAMP[chars[j]], xs[j], ys[j]);
+        ctx.drawImage(wpAtlas, chars[j] * WP_TILE, sy, WP_TILE, WP_TILE, xs[j] - halfDraw, ys[j] - halfDraw, drawSz, drawSz);
       }
     }
 
     // =======================================================================
-    // RENDER PASS 2: SUBTLE SILVER-WHITE BLOOM ON BRIGHTEST CHARACTERS & EYES
+    // RENDER PASS 2: SUBTLE SILVER-WHITE BLOOM (downsampled mip, zero ctx.filter)
     // =======================================================================
     if (glowCnt > 0) {
       const gw = glowCanvas.width;
@@ -1498,23 +1525,20 @@
 
       glowCtx.clearRect(0, 0, gw, gh);
       const gFontSize = Math.max(2.5, fontSize * gsy * 1.18);
-      glowCtx.font = `600 ${gFontSize.toFixed(2)}px "SF Mono", "Menlo", "Consolas", monospace`;
-      glowCtx.textAlign = 'center';
-      glowCtx.textBaseline = 'middle';
-      glowCtx.fillStyle = 'rgba(236, 244, 255, 0.85)';
+      const gDrawSz = (gFontSize / WP_BASE_FS) * WP_TILE;
+      const gHalf = gDrawSz * 0.5;
+      const gsyTile = BUCKETS * WP_TILE;
 
       for (let j = 0; j < glowCnt; j++) {
         if (glowAlpha[j] > 0.22) {
-          glowCtx.fillText(RAMP[glowChar[j]], glowX[j] * gsx, glowY[j] * gsy);
+          glowCtx.drawImage(wpAtlas, glowChar[j] * WP_TILE, gsyTile, WP_TILE, WP_TILE, glowX[j] * gsx - gHalf, glowY[j] * gsy - gHalf, gDrawSz, gDrawSz);
         }
       }
 
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
-      ctx.globalAlpha = 0.28;
-      if ('filter' in ctx) {
-        ctx.filter = 'blur(3.5px)';
-      }
+      ctx.globalAlpha = 0.26;
+      ctx.imageSmoothingEnabled = true;
       ctx.drawImage(glowCanvas, 0, 0, vw, vh);
       ctx.restore();
     }
@@ -1744,6 +1768,29 @@ const AudioDir = {
             };
             prime(this.songEl, SONG_START_OFFSET, true);
             prime(this.ironEl, IRON_OFFSET, false);
+        }
+    },
+    hiddenResumeSongEl: false, hiddenResumeIronEl: false,
+    pauseForHidden() {
+        const a = typeof AC !== "undefined" ? AC : null;
+        if (a && a.state === "running" && a.suspend) { try { a.suspend().catch(() => {}); } catch (_) {} }
+        if (this.songEl && !this.songEl.paused) { this.hiddenResumeSongEl = true; try { this.songEl.pause(); } catch (_) {} }
+        if (this.ironEl && !this.ironEl.paused) { this.hiddenResumeIronEl = true; try { this.ironEl.pause(); } catch (_) {} }
+    },
+    resumeFromHidden(isActive) {
+        if (!isActive) { this.hiddenResumeSongEl = false; this.hiddenResumeIronEl = false; return; }
+        const a = typeof AC !== "undefined" ? AC : null;
+        if (a && a.state === "suspended" && a.resume) { try { a.resume().catch(() => {}); } catch (_) {} }
+        if (this.hiddenResumeSongEl && this.songEl && this.wantSong) { this.hiddenResumeSongEl = false; try { this.songEl.play().catch(() => {}); } catch (_) {} }
+        if (this.hiddenResumeIronEl && this.ironEl && this.wantIron) { this.hiddenResumeIronEl = false; try { this.ironEl.play().catch(() => {}); } catch (_) {} }
+    },
+    hardKillAudio() {
+        this.hiddenResumeSongEl = false; this.hiddenResumeIronEl = false;
+        this.stopAll();
+        if (typeof MUS !== "undefined") MUS = false;
+        if (typeof AC !== "undefined" && AC) {
+            try { if (AC.state !== "closed" && AC.close) AC.close().catch(() => {}); else if (AC.suspend) AC.suspend().catch(() => {}); } catch (_) {}
+            AC = null;
         }
     },
     stopAll() {
@@ -1983,11 +2030,63 @@ const AudioDir = {
         ASH_PAL[i] = `rgb(${ar},${ag},${ab})`;
     }
 
+    /* Pre-baked Glyph Atlases (Canvas2D spritesheets replacing thousands of fillText calls/frame) */
+    const S7_TILE = 28, S7_BASE_FS = 20;
+    const palAtlas = document.createElement("canvas");
+    palAtlas.width = PAL.length * S7_TILE;
+    palAtlas.height = (BUCKETS + 2) * S7_TILE;
+    {
+        const ac2 = palAtlas.getContext("2d");
+        ac2.font = `bold ${S7_BASE_FS}px "Courier New", monospace`;
+        ac2.textAlign = "center"; ac2.textBaseline = "middle";
+        const h = S7_TILE * 0.5;
+        for (let b = 0; b < BUCKETS; b++) {
+            ac2.fillStyle = MONO_PAL[b];
+            const cy = b * S7_TILE + h;
+            for (let c = 1; c < PAL.length; c++) ac2.fillText(PAL[c], c * S7_TILE + h, cy);
+        }
+        ac2.fillStyle = "rgba(42,50,62,0.70)";
+        for (let c = 1; c < PAL.length; c++) ac2.fillText(PAL[c], c * S7_TILE + h, BUCKETS * S7_TILE + h);
+        ac2.fillStyle = "rgba(18,22,28,0.52)";
+        for (let c = 1; c < PAL.length; c++) ac2.fillText(PAL[c], c * S7_TILE + h, (BUCKETS + 1) * S7_TILE + h);
+    }
+    const liveRowCache = new Map(), liveRmpIdx = {};
+    for (let i = 0; i < Z_RMP.length; i++) liveRmpIdx[Z_RMP[i]] = i;
+    function getLiveRow(col) {
+        let row = liveRowCache.get(col);
+        if (row) return row;
+        row = document.createElement("canvas");
+        row.width = Z_RMP.length * S7_TILE; row.height = S7_TILE;
+        const ac2 = row.getContext("2d");
+        ac2.font = `bold ${S7_BASE_FS}px "Courier New", monospace`;
+        ac2.textAlign = "left"; ac2.textBaseline = "top";
+        ac2.fillStyle = col;
+        for (let c = 1; c < Z_RMP.length; c++) ac2.fillText(Z_RMP[c], c * S7_TILE, 0);
+        liveRowCache.set(col, row);
+        return row;
+    }
+
     /* Portrait data for exact Scene 6 snapshot disintegration (lazily unpacked & shared) */
     const PDATA = window.PORTRAIT_DATA;
     const P_COLS = PDATA.cols, P_ROWS = PDATA.rows, P_SRC_W = PDATA.srcW, P_SRC_H = PDATA.srcH;
     const P_CW = P_SRC_W / P_COLS, P_CH = P_SRC_H / P_ROWS;
     const P_RAMP = PDATA.ramp, P_RAMP_LEN = P_RAMP.length;
+    const disAtlas = document.createElement("canvas");
+    disAtlas.width = P_RAMP_LEN * S7_TILE;
+    disAtlas.height = (BUCKETS * 2) * S7_TILE;
+    {
+        const ac2 = disAtlas.getContext("2d");
+        ac2.font = `500 ${S7_BASE_FS}px "SF Mono", "Menlo", "Consolas", monospace`;
+        ac2.textAlign = "center"; ac2.textBaseline = "middle";
+        const h = S7_TILE * 0.5;
+        for (let b = 0; b < BUCKETS; b++) {
+            const cy1 = b * S7_TILE + h, cy2 = (BUCKETS + b) * S7_TILE + h;
+            for (let c = 1; c < P_RAMP_LEN; c++) {
+                ac2.fillStyle = MONO_PAL[b]; ac2.fillText(P_RAMP[c], c * S7_TILE + h, cy1);
+                ac2.fillStyle = ASH_PAL[b]; ac2.fillText(P_RAMP[c], c * S7_TILE + h, cy2);
+            }
+        }
+    }
     const LID_SKIN_RAMP = [4, 6, 7, 8, 9, 12, 13, 14, 15];
     const R_HAIR = 1, R_FACE = 2, R_EYE_L = 3, R_EYE_R = 4, R_BINDI = 5, R_HAND = 6, R_BODY = 7;
     const FACE_CX = PDATA.faceCenter[0] * P_SRC_W, FACE_CY = PDATA.faceCenter[1] * P_SRC_H;
@@ -2358,23 +2457,22 @@ const AudioDir = {
             bX[bi][k] = sx;
             bY[bi][k] = sy;
         }
-        g.font = `bold ${fontSize.toFixed(2)}px "Courier New", monospace`;
+        const drawSz = (fontSize / S7_BASE_FS) * S7_TILE, halfD = drawSz * 0.5;
         if (opts.extrude && sh2Cnt > 0) {
-            g.fillStyle = "rgba(18,22,28,0.52)";
-            for (let j = 0; j < sh2Cnt; j++) g.fillText(PAL[ashChar[0][j]] || ".", ashX[0][j], ashY[0][j]);
+            const sy = (BUCKETS + 1) * S7_TILE;
+            for (let j = 0; j < sh2Cnt; j++) g.drawImage(palAtlas, (ashChar[0][j] || 1) * S7_TILE, sy, S7_TILE, S7_TILE, ashX[0][j] - halfD, ashY[0][j] - halfD, drawSz, drawSz);
         }
         if (opts.extrude && shCnt > 0) {
-            g.fillStyle = "rgba(42,50,62,0.70)";
-            for (let j = 0; j < shCnt; j++) g.fillText(PAL[bChar[0][j]] || ".", bX[0][j], bY[0][j]);
+            const sy = BUCKETS * S7_TILE;
+            for (let j = 0; j < shCnt; j++) g.drawImage(palAtlas, (bChar[0][j] || 1) * S7_TILE, sy, S7_TILE, S7_TILE, bX[0][j] - halfD, bY[0][j] - halfD, drawSz, drawSz);
         }
         for (let b = 1; b < BUCKETS; b++) {
             const cnt = bCnt[b]; if (!cnt) continue;
-            g.fillStyle = MONO_PAL[b];
-            for (let j = 0; j < cnt; j++) g.fillText(PAL[bChar[b][j]] || ".", bX[b][j], bY[b][j]);
+            const sy = b * S7_TILE;
+            for (let j = 0; j < cnt; j++) g.drawImage(palAtlas, (bChar[b][j] || 1) * S7_TILE, sy, S7_TILE, S7_TILE, bX[b][j] - halfD, bY[b][j] - halfD, drawSz, drawSz);
         }
         if (!opts.extrude && bCnt[0] > 0) {
-            g.fillStyle = MONO_PAL[0];
-            for (let j = 0; j < bCnt[0]; j++) g.fillText(PAL[bChar[0][j]] || ".", bX[0][j], bY[0][j]);
+            for (let j = 0; j < bCnt[0]; j++) g.drawImage(palAtlas, (bChar[0][j] || 1) * S7_TILE, 0, S7_TILE, S7_TILE, bX[0][j] - halfD, bY[0][j] - halfD, drawSz, drawSz);
         }
     }
 
@@ -2583,11 +2681,11 @@ const AudioDir = {
                 }
             }
             g.globalAlpha = 1;
-            g.font = `bold ${(baseFs * zoom).toFixed(1)}px "Courier New", monospace`;
+            const drawSz = ((baseFs * zoom) / S7_BASE_FS) * S7_TILE, halfD = drawSz * 0.5;
             for (let b = 0; b < BUCKETS; b++) {
                 const cnt = bCnt[b]; if (!cnt) continue;
-                g.fillStyle = MONO_PAL[b];
-                for (let j = 0; j < cnt; j++) g.fillText(PAL[bChar[b][j]], bX[b][j], bY[b][j]);
+                const sy = b * S7_TILE;
+                for (let j = 0; j < cnt; j++) g.drawImage(palAtlas, bChar[b][j] * S7_TILE, sy, S7_TILE, S7_TILE, bX[b][j] - halfD, bY[b][j] - halfD, drawSz, drawSz);
             }
         }
 
@@ -2936,9 +3034,10 @@ const AudioDir = {
 
         g.font = `500 ${baseFontSize.toFixed(2)}px "SF Mono", "Menlo", "Consolas", "Liberation Mono", "Courier New", monospace`;
         g.textAlign = "center"; g.textBaseline = "middle";
+        const dDisSz = (baseFontSize / S7_BASE_FS) * S7_TILE, dHalf = dDisSz * 0.5;
         for (let b = 0; b < BUCKETS; b++) {
-            const cnt = bCnt[b]; if (cnt) { g.fillStyle = MONO_PAL[b]; const chs = bChar[b], xs = bX[b], ys = bY[b]; for (let j = 0; j < cnt; j++) g.fillText(P_RAMP[chs[j]], xs[j], ys[j]); }
-            const acnt = ashCnt[b]; if (acnt) { g.fillStyle = ASH_PAL[b]; const chs = ashChar[b], xs = ashX[b], ys = ashY[b]; for (let j = 0; j < acnt; j++) g.fillText(P_RAMP[chs[j]], xs[j], ys[j]); }
+            const cnt = bCnt[b]; if (cnt) { const sy = b * S7_TILE, chs = bChar[b], xs = bX[b], ys = bY[b]; for (let j = 0; j < cnt; j++) g.drawImage(disAtlas, chs[j] * S7_TILE, sy, S7_TILE, S7_TILE, xs[j] - dHalf, ys[j] - dHalf, dDisSz, dDisSz); }
+            const acnt = ashCnt[b]; if (acnt) { const sy = (BUCKETS + b) * S7_TILE, chs = ashChar[b], xs = ashX[b], ys = ashY[b]; for (let j = 0; j < acnt; j++) g.drawImage(disAtlas, chs[j] * S7_TILE, sy, S7_TILE, S7_TILE, xs[j] - dHalf, ys[j] - dHalf, dDisSz, dDisSz); }
         }
     }
 
@@ -2980,19 +3079,24 @@ const AudioDir = {
         g.globalAlpha = 1; g.textAlign = "left";
     }
     function drawLive() {
-        const curFs = Z_FS || fs; g.font = `bold ${curFs}px "Courier New", monospace`; g.textBaseline = "top"; g.textAlign = "left";
-        const L = parseFloat(Z_PRE.style.left) || 0; let last = "";
-        for (const c of Z_CELLS) { if (c[3] !== last) { g.fillStyle = c[3]; last = c[3]; } g.fillText(c[2], L + c[0] * 0.6 * curFs, c[1] * curFs); }
+        const curFs = Z_FS || fs, L = parseFloat(Z_PRE.style.left) || 0, drawSz = (curFs / S7_BASE_FS) * S7_TILE;
+        let last = "", row = null;
+        for (let i = 0; i < Z_CELLS.length; i++) {
+            const c = Z_CELLS[i], idx = liveRmpIdx[c[2]];
+            if (!idx) continue;
+            if (c[3] !== last) { last = c[3]; row = getLiveRow(last); }
+            g.drawImage(row, idx * S7_TILE, 0, S7_TILE, S7_TILE, L + c[0] * 0.6 * curFs, c[1] * curFs, drawSz, drawSz);
+        }
     }
 
     /* ===== Master State Machine ===== */
-    let phase = "wait", pt = 0, last = 0, done = false, stTime = 0, manualSongT = null, manualSec2 = null;
+    let phase = "wait", pt = 0, last = 0, done = false, stTime = 0, manualSongT = null, manualSec2 = null, fxCleared = false;
     Z_PRE.style.visibility = "hidden";
     function enter(p) { phase = p; pt = 0; }
 
     function startIntro() {
         // Note: do NOT call stopAll() here if initial tap just triggered prime() milliseconds earlier!
-        done = false; portraitOn = false; disBuilt = false; stTime = 0; s2Sec = 0; manualSec2 = null; hitT = -1; fx.style.transform = "";
+        done = false; portraitOn = false; disBuilt = false; fxCleared = false; stTime = 0; s2Sec = 0; manualSec2 = null; hitT = -1; fx.style.transform = "";
         Z_CELLS.length = 0; Z_lastA = 0;
         window.__STOP3D = false; Z_PAUSE = false; Z_PRE.style.display = ""; Z_PRE.style.visibility = "hidden";
         reset(); landed = false; laughed = false;
@@ -3001,7 +3105,7 @@ const AudioDir = {
     }
     function enterScene3() {
         window.__STOP3D = true; Z_PAUSE = true; Z_PRE.style.display = "none";
-        stTime = 0; portraitOn = false; disBuilt = false; manualSec2 = null;
+        stTime = 0; portraitOn = false; disBuilt = false; fxCleared = false; manualSec2 = null;
         AudioDir.startSong();
         enter("music");
     }
@@ -3023,6 +3127,18 @@ const AudioDir = {
     addEventListener("pointerdown", () => handleStartOrReplay(), { passive: true });
     addEventListener("keydown", (e) => {
         if (e.code === "Space" || e.code === "Enter" || (e.code === "KeyR" && done)) { e.preventDefault(); handleStartOrReplay(); }
+    });
+    // Immediately stop/suspend audio when tab/window/mobile browser closes or backgrounds!
+    addEventListener("pagehide", () => AudioDir.hardKillAudio());
+    addEventListener("beforeunload", () => AudioDir.hardKillAudio());
+    addEventListener("unload", () => AudioDir.hardKillAudio());
+    document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+            last = 0;
+            AudioDir.pauseForHidden();
+        } else {
+            AudioDir.resumeFromHidden(!done && phase !== "wait" && phase !== "black");
+        }
     });
 
     window.__CINEMA__ = {
@@ -3096,9 +3212,13 @@ const AudioDir = {
             if (stTime < T_SNAP) {
                 // On [SNAP!] at st=0: untouched #wallpaper portrait immediately begins emerging while PRANAV CS shatters!
                 if (!portraitOn) startPortrait();
-                g.clearRect(0, 0, W, H);
                 if (stTime < T_DISSOLVE_DUR) {
+                    fxCleared = false;
+                    g.clearRect(0, 0, W, H);
                     drawNameDissolve(smt(0, T_DISSOLVE_DUR, stTime), now);
+                } else if (!fxCleared) {
+                    fxCleared = true;
+                    g.clearRect(0, 0, W, H);
                 }
             } else if (stTime < T_DIS_END) {
                 drawDisintegration(stTime);
